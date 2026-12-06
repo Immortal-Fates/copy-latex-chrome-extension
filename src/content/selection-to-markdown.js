@@ -162,41 +162,119 @@
       const range = document.createRange();
       range.setStart(start.node, start.offset);
       range.setEnd(end.node, end.offset);
+      // Never delete already-converted math markers: a raw \(...\) or \[...\]
+      // pair can span across inline formulas in the source text.
+      const contents = range.cloneContents();
+      if (contents.querySelector?.('.latex-marker')) return;
       range.deleteContents();
       range.insertNode(createLatexMarker(latex, mode));
     });
   }
 
+  // Gemini renders citation *markers* as <source-footnote>/<sup class="superscript">,
+  // but it also wraps the cited *prose* in spans such as
+  // <span class="citation-3 citation-end-3">real sentence…</span>.
+  // Only the marker UI may be removed; deleting the wrapper deletes the text.
+  // The same applies to <ul data-citation-layout="…">: that is a layout container
+  // for content lists, not a citation marker.
   function removeCitationElements(container) {
-    container.querySelectorAll('button').forEach((btn) => btn.remove());
-    const citationSelectors = [
+    const markerSelectors = [
+      'source-footnote',
+      'source-inline-chip',
+      'sources-carousel',
+      'sources-carousel-inline',
+      'sources-container',
+      '.sources-list',
+      'sup.superscript',
+      'fact-check-badge',
+      '[data-testid*="citation"]',
+      '[data-test-id*="citation"]',
+    ];
+
+    const removeIfMarkerOnly = (el) => {
+      if (!container.contains(el)) return;
+      // A UI marker never owns the converted LaTeX markers or block content.
+      if (el.querySelector?.('.latex-marker, .katex, mjx-container, math, p, li, table, pre')) return;
+      const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (text.length > 24) return;
+      el.remove();
+    };
+
+    markerSelectors.forEach((selector) => {
+      container.querySelectorAll(selector).forEach(removeIfMarkerOnly);
+    });
+
+    // Message action buttons are icon-only UI, but never delete a button that
+    // actually carries text or math.
+    container.querySelectorAll('button').forEach((btn) => {
+      if (btn.querySelector?.('.latex-marker, .katex, mjx-container, math')) return;
+      if ((btn.textContent || '').trim().length > 24) return;
+      btn.remove();
+    });
+
+    // Inline citation chips from other sites. If a matched element wraps prose
+    // or math, unwrap it instead of removing it.
+    const chipSelectors = [
       'curation-citation',
       '[data-cite-tag]',
-      '[data-citation-layout]',
       '[data-topic-title]',
       '[data-document-id]',
       '[data-doc-chip-type]',
       '.inline-chip',
       '.inline-chip-pill',
       '.citation',
-      '[class*="citation"]',
       '[class*="source-chip"]',
       '[class*="grounding-chip"]',
       '[class*="attribution"]',
       '[class*="fact-check"]',
-      'sources-carousel',
-      'sources-container',
-      '.sources-list',
       'citation-container',
       'citation-element',
-      'fact-check-badge',
-      '[data-testid*="citation"]',
-      '[data-test-id*="citation"]',
       'a[href*="google.com/url?"]',
       'sup[class*="citation"]',
     ];
-    citationSelectors.forEach((selector) => {
-      container.querySelectorAll(selector).forEach((el) => el.remove());
+
+    const unwrapElement = (el) => {
+      const parent = el.parentNode;
+      if (!parent) return;
+      while (el.firstChild) parent.insertBefore(el.firstChild, el);
+      parent.removeChild(el);
+    };
+
+    chipSelectors.forEach((selector) => {
+      Array.from(container.querySelectorAll(selector)).forEach((el) => {
+        if (!container.contains(el)) return;
+        const hasContent = !!el.querySelector?.(
+          '.latex-marker, .katex, mjx-container, math, p, li, table, pre, blockquote'
+        );
+        const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        const isBareMarker =
+          !text || /^[\[\(（【]?\s*[\d\s,;，、.\-–—]+\s*[\]\)）】]?$/.test(text);
+        if (!hasContent && isBareMarker) {
+          el.remove();
+        } else {
+          unwrapElement(el);
+        }
+      });
+    });
+  }
+
+  // Adjacent inline formulas such as $L$ next to $V$ would otherwise produce
+  // the ambiguous "$L$$V$" (and the old post-processing regex turned that into
+  // display math). Insert a real space between adjacent inline markers.
+  function separateAdjacentInlineMarkers(container) {
+    container.querySelectorAll('.latex-marker').forEach((marker) => {
+      if (marker.getAttribute('data-latex-mode') !== 'inline') return;
+      const next = marker.nextSibling;
+      if (!next) return;
+      const nextIsInlineMarker =
+        next.nodeType === Node.ELEMENT_NODE &&
+        next.classList?.contains('latex-marker') &&
+        next.getAttribute('data-latex-mode') === 'inline';
+      const nextTextStartsWithDollar =
+        next.nodeType === Node.TEXT_NODE && /^\s*\$/.test(next.nodeValue || '');
+      if (nextIsInlineMarker || nextTextStartsWithDollar) {
+        marker.parentNode?.insertBefore(document.createTextNode(' '), next);
+      }
     });
   }
 
@@ -508,6 +586,7 @@
     normalizeBoldForMarkdown(container);
     normalizeListsForMarkdown(container);
     normalizeTablesForMarkdown(container);
+    separateAdjacentInlineMarkers(container);
 
     // 4) Convert to Markdown using Turndown
 
@@ -605,9 +684,11 @@
     const htmlString = container.innerHTML;
     let markdown = turndownService.turndown(htmlString);
 
-    markdown = markdown.replace(/\$\$\s*([\s\S]*?)\s*\$\$/g, (_, latex) => {
-      return `\n\n$$\n${latex.trim()}\n$$\n\n`;
-    });
+    // Do not post-process $$...$$ with a greedy regex: adjacent inline formulas
+    // ($L$$V$) match it and get rewritten as display math with broken delimiters.
+    // Display markers are already emitted as block-level $$...$$ by the
+    // latexMarker Turndown rule and adjacent inline markers are separated above.
+
     // Normalize (convert lines with only whitespaces to empty lines)
     markdown = markdown.replace(/^[ \t]+$/gm, '');
     // Then collapse 3 or more newlines to 2 newlines
